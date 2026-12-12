@@ -43,9 +43,8 @@ import {
   setCanonicalUserPreferences,
 } from "../../state/user-preferences.js";
 import { prepareUserProfileCatalog } from "../../state/user-profile-list.js";
-import { authorizeOperatorScopesForMethod } from "../method-scopes.js";
+import { prepareDeviceTokenBindingLookup } from "../openclaw-id/device-token-binding.js";
 import { isNamedOperatorRoleEnforcementEnabled } from "../operator-role-enforcement.js";
-import { isRoleAuthorizedForMethod, parseGatewayRole } from "../role-policy.js";
 import {
   getSessionRowProjection,
   requireSessionRowProjection,
@@ -84,29 +83,15 @@ function hasValidWebPushQuietHoursTimeZone(preferences: {
 }
 
 function createWebPushRequestGuard(options: PushRequestOptions) {
-  const { client, req } = options;
+  const { client } = options;
   const authority = readGatewayRequestMutationAuthority(options);
-  const method = req.method;
-  const deviceId = normalizeOptionalString(client?.connect.device?.id);
   const profileReference = client?.authenticatedUserProfile?.profileId;
-  const assertPolicyCurrent = () => {
-    const role = parseGatewayRole(client?.connect.role ?? "operator");
-    if (
-      !role ||
-      !isRoleAuthorizedForMethod(role, method) ||
-      !authorizeOperatorScopesForMethod(method, client?.connect.scopes ?? []).allowed ||
-      normalizeOptionalString(client?.connect.device?.id) !== deviceId
-    ) {
-      throw new Error("Web Push requester authority changed");
-    }
-  };
   const assertCurrent = (expectedProfile: string | undefined) => {
     if (authority.family === "worker") {
       authority.assertWorkerCurrent();
     } else {
       authority.assertCurrent();
     }
-    assertPolicyCurrent();
     if (client?.authenticatedUserProfile?.profileId !== expectedProfile) {
       throw new Error("Web Push requester profile changed");
     }
@@ -250,31 +235,33 @@ export const pushHandlers = {
           respondError(respond, ErrorCodes.INVALID_REQUEST, transport.error);
           return;
         }
-        const alert = { ...transport.transport, nodeId, title, body };
-        const result =
-          params.sessionKey === undefined
-            ? await sendApnsAlert(alert)
-            : await (async () => {
-                const identity = await loadOrCreateProcessDeviceIdentityAsync();
-                const projection = requireSessionRowProjection(context);
-                const selection = {
-                  projection,
-                  client,
-                  p: { key: params.sessionKey },
-                  isCurrent: () => getSessionRowProjection(context) === projection,
-                };
-                const preparedAlert = await withPreparedSessionResolve(selection, (resolved) => {
-                  sessionMutationAuthorization?.assertCurrent();
-                  if (!resolved.ok || !("key" in resolved)) {
-                    throw new Error("Push chat destination is unavailable");
-                  }
-                  return {
-                    ...alert,
-                    destination: { gatewayDeviceId: identity.deviceId, sessionKey: resolved.key },
-                  };
-                });
-                return await sendApnsAlert(preparedAlert);
-              })();
+        let destination: { gatewayDeviceId: string; sessionKey: string } | undefined;
+        if (params.sessionKey !== undefined) {
+          const identity = await loadOrCreateProcessDeviceIdentityAsync();
+          const projection = requireSessionRowProjection(context);
+          destination = await withPreparedSessionResolve(
+            {
+              projection,
+              client,
+              p: { key: params.sessionKey },
+              isCurrent: () => getSessionRowProjection(context) === projection,
+            },
+            (resolved) => {
+              sessionMutationAuthorization?.assertCurrent();
+              if (!resolved.ok || !("key" in resolved)) {
+                throw new Error("Push chat destination is unavailable");
+              }
+              return { gatewayDeviceId: identity.deviceId, sessionKey: resolved.key };
+            },
+          );
+        }
+        const result = await sendApnsAlert({
+          ...transport.transport,
+          nodeId,
+          title,
+          body,
+          ...(destination ? { destination } : {}),
+        });
         if (
           shouldClearStoredApnsRegistration({
             registration,
@@ -333,11 +320,23 @@ export const pushHandlers = {
       await respondUnavailableOnThrow(respond, async () => {
         try {
           const requester = createWebPushRequestGuard(options);
+          const principal = client?.internal?.openclawIdPrincipal;
+          const devicePeer = principal ? await prepareDeviceTokenBindingLookup() : undefined;
+          const guard = requester.prepareMutation();
+          const assertCurrent = () => {
+            guard.assertCurrent();
+            if (principal && devicePeer?.(deviceId, "operator") !== principal.peerKey) {
+              throw new Error(
+                "OpenClaw ID browser binding is unavailable; reconnect before subscribing",
+              );
+            }
+          };
+          assertCurrent();
           const subscription = await registerWebPushSubscription({
             endpoint: params.endpoint,
             keys: params.keys,
             binding: { deviceId, userProfileId: userProfileId ?? null },
-            guard: requester.prepareMutation(),
+            guard: { ...guard, assertCurrent },
           });
           respond(true, { subscriptionId: subscription.subscriptionId }, undefined);
         } catch (error) {

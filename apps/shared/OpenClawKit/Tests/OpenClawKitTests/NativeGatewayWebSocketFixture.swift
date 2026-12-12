@@ -132,6 +132,13 @@ final class NativeGatewayWebSocketFixture: @unchecked Sendable {
     /// Test-only Gateway methods after connect. Nil payload answers "unknown method".
     typealias RequestHandler = @Sendable (_ role: String, _ method: String, _ params: [String: Any]) -> [String: Any]?
     private var openRequestHandler: RequestHandler?
+    private var preResponseEvents: (@Sendable (String) -> [[String: Any]])?
+
+    var eventsBeforeResponse: (@Sendable (String) -> [[String: Any]])? {
+        get { self.queue.sync { self.preResponseEvents } }
+        set { self.queue.sync { self.preResponseEvents = newValue } }
+    }
+
     private var advertisedCapabilities: [String] = []
 
     var requestHandler: RequestHandler? {
@@ -153,6 +160,9 @@ final class NativeGatewayWebSocketFixture: @unchecked Sendable {
         else { return false }
         let params = request["params"] as? [String: Any] ?? [:]
         if let payload = handler(client.role, method, params) {
+            for event in self.preResponseEvents?(method) ?? [] {
+                self.sendJSON(event, index: index)
+            }
             self.sendJSON(["type": "res", "id": id, "ok": true, "payload": payload], index: index)
         } else {
             self.sendJSON([

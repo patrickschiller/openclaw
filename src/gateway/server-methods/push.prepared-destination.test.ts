@@ -23,7 +23,8 @@ vi.mock("../../infra/push-apns.js", async (importOriginal) => ({
   sendApnsAlert: vi.fn(async () => ({ ok: true, status: 200 })),
 }));
 // mock-isolation: bind the synthetic sending Gateway without reading its host identity.
-vi.mock("../../infra/device-identity-async.js", () => ({
+vi.mock("../../infra/device-identity-async.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../infra/device-identity-async.js")>()),
   loadOrCreateProcessDeviceIdentityAsync: async () => ({ deviceId: "fixture-gateway" }),
 }));
 afterEach(() => vi.clearAllMocks());

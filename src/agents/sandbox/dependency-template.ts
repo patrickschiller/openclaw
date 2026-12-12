@@ -2,6 +2,7 @@ import path from "node:path";
 import { observeDiagnosticsTimelinePhases } from "../../infra/diagnostics-timeline.js";
 import { redactSensitiveText } from "../../logging/redact.js";
 import { captureOpenClawStateWorkerContext } from "../../state/openclaw-state-worker-context.js";
+import type { WorkspaceStateGuard } from "../workspace-state-store.worker-contract.js";
 import { timeWorktreePreparationPhase } from "../worktrees/preparation-timing.js";
 import { resolveSandboxDependencyStore } from "./config-contract.js";
 import {
@@ -34,7 +35,7 @@ const CONTAINER_PREFIX = "openclaw-deps-";
 const SCOPE_PREFIX = "worktree-dependencies:";
 const DEPENDENCY_PHASE = "attempt.setup.sandbox.workspace_selection.prepare.reconcile.dependency";
 
-class SandboxDependencyStorageError extends Error {}
+class SandboxDependencyPreparationError extends Error {}
 
 type StartedBuilder = {
   containerName: string;
@@ -112,6 +113,7 @@ export async function retireSandboxDependencyTemplate(
   directory: string,
   rollbackGuard: () => void,
   started?: StartedBuilder,
+  stateGuard?: WorkspaceStateGuard,
 ): Promise<void> {
   using phases = observeDiagnosticsTimelinePhases(`${DEPENDENCY_PHASE}.retire.registry`);
   const context = captureOpenClawStateWorkerContext();
@@ -128,7 +130,7 @@ export async function retireSandboxDependencyTemplate(
   phases.mark(`${DEPENDENCY_PHASE}.retire.builders`);
   for (const entry of entries) {
     if (entry.sessionKey.startsWith(SCOPE_PREFIX)) {
-      await retireSandboxDependencyBuilder(entry, assertOwner, false, started);
+      await retireSandboxDependencyBuilder(entry, assertOwner, false, started, stateGuard);
     }
   }
 }
@@ -139,6 +141,7 @@ export async function retireSandboxDependencyBuilder(
   assertOwner: () => void,
   remove = false,
   started?: StartedBuilder,
+  stateGuard?: WorkspaceStateGuard,
 ): Promise<void> {
   using phases = observeDiagnosticsTimelinePhases(`${DEPENDENCY_PHASE}.retire.lock`);
   const context = captureOpenClawStateWorkerContext();
@@ -148,6 +151,7 @@ export async function retireSandboxDependencyBuilder(
       phases.mark(`${DEPENDENCY_PHASE}.retire.claim`);
       assertOwner();
       const entry = await beginSandboxRegistryRemoval(candidate, {
+        ...stateGuard,
         beforeLegacyApply: assertOwner,
       });
       if (!entry) {
@@ -164,10 +168,12 @@ export async function retireSandboxDependencyBuilder(
       ) {
         throw new Error("Dependency template builder has no local engine owner; template retained");
       }
-      const engine =
-        entry.backendId === "podman"
+      const engine = {
+        ...(entry.backendId === "podman"
           ? bindPodmanSandboxEngine(entry.backendTarget!)
-          : DOCKER_SANDBOX_ENGINE;
+          : DOCKER_SANDBOX_ENGINE),
+        stateGuard,
+      };
       phases.mark(`${DEPENDENCY_PHASE}.retire.target`);
       await validateSandboxContainerEngineTarget(engine, entry.backendTarget);
       assertCurrent();
@@ -246,6 +252,7 @@ export async function prepareSandboxDependencyTemplate(params: {
   cfg: SandboxConfig;
   scopeKey: string;
   identity: SandboxDependencyTemplateIdentity;
+  idleIoPriority?: boolean;
   signal?: AbortSignal;
   assertCurrent: () => void;
   rollbackGuard: () => void;
@@ -319,7 +326,7 @@ export async function prepareSandboxDependencyTemplate(params: {
             containerId,
             "/bin/sh",
             "-c",
-            `exec pnpm install ${docker.network === "none" ? "--offline " : ""}--frozen-lockfile --config.optimistic-repeat-install=false --store-dir "$PNPM_CONFIG_STORE_DIR"`,
+            `${params.idleIoPriority ? "if command -v ionice >/dev/null 2>&1; then set -- ionice -c 3; fi; " : ""}exec "$@" pnpm install ${docker.network === "none" ? "--offline " : ""}--frozen-lockfile --config.optimistic-repeat-install=false --store-dir "$PNPM_CONFIG_STORE_DIR"`,
           ],
           {
             allowFailure: true,
@@ -337,7 +344,7 @@ export async function prepareSandboxDependencyTemplate(params: {
       if (
         /ENOSPC|no\s+space\s+left\s+on\s+device/iu.test(`${installed.stdout}\n${installed.stderr}`)
       ) {
-        throw new SandboxDependencyStorageError(
+        throw new SandboxDependencyPreparationError(
           "Sandbox dependency installation ran out of space. Check free bytes and inodes in /tmp/openclaw-deps and the workspace. For a full temporary pnpm store, set sandbox.docker.env.PNPM_CONFIG_STORE_DIR to a disk-backed workspace path, then retry.",
         );
       }
@@ -354,7 +361,7 @@ export async function prepareSandboxDependencyTemplate(params: {
     } catch (error) {
       // Exceptions may include engine invocation details; retain only the failure category.
       assertCurrent();
-      if (error instanceof SandboxDependencyStorageError) {
+      if (error instanceof SandboxDependencyPreparationError) {
         throw error;
       }
       return {

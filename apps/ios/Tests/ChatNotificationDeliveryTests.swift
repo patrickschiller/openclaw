@@ -95,6 +95,7 @@ struct ChatNotificationDeliveryTests {
             #expect(GatewaySettingsStore.loadGatewayFocusedChatSessionKey(stableID: stableID) == self.request
                 .sessionKey)
             #expect(model.openChatRequestID == 1)
+            #expect(self.destinationReads(server) == 2)
             await model.handleChatNotification(self.request)
             #expect(model.openChatRequestID == 1)
             #expect(!server.rpcMethods.contains("chat.send"))

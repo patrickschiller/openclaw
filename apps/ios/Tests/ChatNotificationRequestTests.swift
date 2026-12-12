@@ -6,7 +6,7 @@ struct ChatNotificationRequestTests {
     private let request = ChatNotificationRequest(
         notificationID: "synthetic-notification", gatewayDeviceId: "gateway-a", sessionKey: "agent:main:incident")
 
-    @Test func parsesOnlyScopedDiagnosticPushDestinations() {
+    @Test func `parses only scoped diagnostic push destinations`() {
         let destination: [String: Any] = ["gatewayDeviceId": "gateway-a", "sessionKey": "agent:main:incident"]
         #expect(ChatNotificationRequest.parse(notificationID: "synthetic-notification", userInfo: [
             "openclaw": ["kind": "push.test", "destination": destination],
@@ -25,35 +25,39 @@ struct ChatNotificationRequestTests {
         }
     }
 
-    @Test @MainActor func resolvesOnlyOnTheAuthorizedGatewayWithoutSending() async throws {
+    @Test @MainActor func `resolves only on the authorized gateway without sending`() async {
         var lookedUp: [String] = []
         let result = await self.request.resolve(
             gatewayIdentity: { "gateway-a" },
-            session: { key in lookedUp.append(key); return key },
+            session: { key in lookedUp.append(key)
+                return key
+            },
             isCurrent: { true })
         #expect(result == self.request.sessionKey)
         #expect(lookedUp == [self.request.sessionKey])
     }
 
-    @Test @MainActor func wrongGatewayDoesNotEvenLookUpTheConversation() async throws {
+    @Test @MainActor func `wrong gateway does not even look up the conversation`() async {
         var lookedUp = false
         let result = await self.request.resolve(
             gatewayIdentity: { "gateway-b" },
-            session: { _ in lookedUp = true; return self.request.sessionKey },
+            session: { _ in lookedUp = true
+                return self.request.sessionKey
+            },
             isCurrent: { true })
         #expect(result == nil)
         #expect(!lookedUp)
     }
 
     @Test(arguments: [nil, "agent:main:another"] as [String?])
-    @MainActor func missingInaccessibleOrRetargetedSessionsDoNotOpen(resolved: String?) async throws {
+    @MainActor func `missing inaccessible or retargeted sessions do not open`(resolved: String?) async {
         let result = await self.request.resolve(
             gatewayIdentity: { "gateway-a" }, session: { _ in resolved }, isCurrent: { true })
         #expect(result == nil)
     }
 
     @Test(arguments: [true, false]) @MainActor
-    func authorityChangesAcrossEitherAwaitDiscardTheDestination(duringIdentity: Bool) async throws {
+    func `authority changes across either await discard the destination`(duringIdentity: Bool) async {
         var current = true
         var lookedUp = false
         let result = await self.request.resolve(
@@ -71,12 +75,14 @@ struct ChatNotificationRequestTests {
         #expect(lookedUp == !duringIdentity)
     }
 
-    @Test @MainActor func revokedPairingCannotAuthorizeNavigation() async {
+    @Test @MainActor func `revoked pairing cannot authorize navigation`() async {
         enum Refusal: Error { case revoked }
         do {
             _ = try await self.request.resolve(
                 gatewayIdentity: { throw Refusal.revoked },
-                session: { _ in Issue.record("A revoked connection must not read the session"); return nil },
+                session: { _ in Issue.record("A revoked connection must not read the session")
+                    return nil
+                },
                 isCurrent: { true })
             Issue.record("Expected the current connection's refusal")
         } catch Refusal.revoked {
