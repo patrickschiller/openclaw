@@ -44,12 +44,16 @@ struct ChatNotificationDeliveryTests {
             replies["sessions.resolve"] = [.failure("FORBIDDEN")]
             server.rpcReplies = replies
             await model.handleChatNotification(self.request)
-            #expect(server.rpcMethods.contains("sessions.resolve"))
-            #expect(model.pendingChatNotification == nil)
+            try await TestWait.observed("refused notification tap consumed") {
+                model.pendingChatNotification == nil
+            }
+            #expect(server.rpcMethods.count { $0 == "sessions.resolve" } == 1)
             #expect(model.openChatRequestID == before)
             let requestsBeforeDuplicate = self.destinationReads(server)
             await model.handleChatNotification(self.request)
             #expect(self.destinationReads(server) == requestsBeforeDuplicate)
+            #expect(model.pendingChatNotification == nil)
+            #expect(model.openChatRequestID == before)
             #expect(!server.rpcMethods.contains("chat.send"))
         }
     }
