@@ -61,13 +61,13 @@ export type PreparedModelRuntimeCatalogAccessParams = {
   agentFacts: PreparedModelRuntimeAgentFacts;
   nativeConfigFingerprint: string;
   retainNativeInventory?: boolean;
+  initialConfiguredCatalog?: ModelCatalogSnapshot;
   catalogFacts: PreparedModelRuntimeCatalogFacts;
   pluginGeneration: PreparedModelRuntimePluginGeneration;
   isCurrent: () => boolean;
   retirementSignal: AbortSignal;
   inventoryOwner: Pick<PreparedModelRuntimeOwner, "catalogInventory" | "catalogAttempt"> &
     Partial<Pick<PreparedModelRuntimeOwner, "provenance">>;
-  /** The agent's account inventory; a cold owner for another workspace starts from it. */
   seedInventory?: PreparedModelCatalogInventory;
 };
 

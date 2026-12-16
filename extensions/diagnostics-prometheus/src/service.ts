@@ -389,7 +389,6 @@ function recordDiagnosticEvent(
       recordSessionDiagnosticEvent(store, evt);
       return;
     case "diagnostic.child_process.spawn":
-      // Git owners and SQLite session transports carry bounded operation labels.
       store.counter(
         "openclaw_child_process_spawn_total",
         "Successful child launches through the shared spawn and exec owners.",
@@ -521,9 +520,6 @@ function recordDiagnosticEvent(
   }
 }
 
-// Gateway authentication applies the caller's named-role scope ceiling, but the route's own
-// read authorization belongs to this plugin. Mirror the Gateway read implication set so a
-// scope-narrowed operator identity cannot scrape diagnostics it may not read.
 const METRICS_READ_SCOPE = "operator.read";
 const METRICS_READ_IMPLYING_SCOPES = [
   METRICS_READ_SCOPE,
@@ -542,8 +538,6 @@ function createMetricsHandler(
   beforeRender: () => void,
 ): OpenClawPluginHttpRouteHandler {
   return (req: IncomingMessage, res: ServerResponse) => {
-    // Fail closed before any metric rendering, including for HEAD probes that would
-    // otherwise disclose the document size to an unauthorized caller.
     if (!hasMetricsReadScope()) {
       res.statusCode = 403;
       res.setHeader("Cache-Control", "no-store");
@@ -567,7 +561,6 @@ function createMetricsHandler(
     res.setHeader("Content-Length", String(body.length));
     res.flushHeaders();
     res.end(req.method === "HEAD" ? undefined : body, (error?: Error | null) => {
-      // Only the completed response owns this backing store; prefixes stay in the metric store.
       if (!error) {
         body.buffer.transfer(0);
       }
@@ -584,7 +577,10 @@ type PrometheusExporterHealthUpdate = {
 };
 type TrustedExporterDiagnosticsBridge = Pick<
   NonNullable<OpenClawPluginServiceContext["internalDiagnostics"]>,
-  "emit" | "collectOutboundHttpBodyMetrics"
+  | "emit"
+  | "collectAgentRunRegistryMetrics"
+  | "collectOutboundHttpBodyMetrics"
+  | "readTurnObjectCensus"
 > & {
   reportExporterHealth?: (update: PrometheusExporterHealthUpdate) => void;
 };
@@ -598,15 +594,17 @@ export function createDiagnosticsPrometheusExporter() {
   });
   let subscriptions: Array<(() => void) | undefined> = [];
   let internalDiagnostics: TrustedExporterDiagnosticsBridge | undefined;
+  let readTurnObjectCensus: TrustedExporterDiagnosticsBridge["readTurnObjectCensus"];
+  let registry:
+    | ReturnType<NonNullable<TrustedExporterDiagnosticsBridge["collectAgentRunRegistryMetrics"]>>
+    | undefined;
   let outboundHttp:
     | ReturnType<NonNullable<TrustedExporterDiagnosticsBridge["collectOutboundHttpBodyMetrics"]>>
     | undefined;
   const reportExporterStatus = (update: PrometheusExporterHealthUpdate) => {
     try {
       internalDiagnostics?.reportExporterHealth?.(update);
-    } catch {
-      // Exporter health must never affect the exporter lifecycle.
-    }
+    } catch {}
     const { transport: _transport, ...event } = update;
     internalDiagnostics?.emit({
       type: "telemetry.exporter",
@@ -626,12 +624,13 @@ export function createDiagnosticsPrometheusExporter() {
       logger = ctx.logger;
       reserveMainGcHistograms(store);
       const enabled = isDiagnosticsEnabled(ctx.config);
+      readTurnObjectCensus = enabled ? ctx.internalDiagnostics?.readTurnObjectCensus : undefined;
+      registry = enabled ? ctx.internalDiagnostics?.collectAgentRunRegistryMetrics?.() : undefined;
       outboundHttp = enabled
         ? ctx.internalDiagnostics?.collectOutboundHttpBodyMetrics?.()
         : undefined;
       const identity = enabled ? ctx.internalDiagnostics?.getRuntimeIdentity?.() : undefined;
       if (identity) {
-        // Reserve one sample before event traffic; runtime identity must survive saturation.
         store.gauge(
           "openclaw_gateway_build_info",
           "Identity of the hosting process and its loaded build; not a health or exporter epoch.",
@@ -643,6 +642,7 @@ export function createDiagnosticsPrometheusExporter() {
         );
       }
       subscriptions = [
+        registry?.stop,
         outboundHttp?.stop,
         ctx.internalDiagnostics?.onGatewayWorkMetrics?.((snapshot) => {
           if (!snapshot) {
@@ -682,7 +682,6 @@ export function createDiagnosticsPrometheusExporter() {
               );
             }
           },
-          // Metrics do not consume logs; avoid enabling their diagnostic copy/formatting path.
           {
             exclude: ["log.record", "worker.request", "gateway.ws.event"],
             includePromptStats: false,
@@ -709,7 +708,9 @@ export function createDiagnosticsPrometheusExporter() {
         status: "dropped",
       });
       internalDiagnostics = undefined;
+      registry = undefined;
       outboundHttp = undefined;
+      readTurnObjectCensus = undefined;
       store.reset();
       logger = undefined;
     },
@@ -717,6 +718,104 @@ export function createDiagnosticsPrometheusExporter() {
 
   return {
     handler: createMetricsHandler(store, () => {
+      const snapshot = registry?.read();
+      if (snapshot) {
+        store.gauge(
+          "openclaw_agent_run_registry_contexts",
+          "Resident agent run registry contexts, including unowned entries.",
+          {},
+          snapshot.contexts,
+        );
+        store.gauge(
+          "openclaw_agent_run_registry_claims",
+          "Outstanding tracked agent run context claims.",
+          {},
+          snapshot.claims,
+        );
+        store.gauge(
+          "openclaw_agent_run_registry_queued_leases",
+          "Queued leases on resident agent run contexts.",
+          {},
+          snapshot.queuedLeases,
+        );
+        store.gauge(
+          "openclaw_agent_run_registry_deferred_clears",
+          "Resident agent run contexts awaiting claim release after a clear request.",
+          {},
+          snapshot.deferred,
+        );
+        store.gauge(
+          "openclaw_agent_run_registry_oldest_deferred_clear_seconds",
+          "Oldest pending clear age observed during collection, or zero when none.",
+          {},
+          snapshot.oldestDeferredSeconds,
+        );
+        store.counterValue(
+          "openclaw_agent_run_registry_installs_total",
+          "Agent run contexts installed, including replacements.",
+          {},
+          snapshot.installs,
+        );
+        store.counterValue(
+          "openclaw_agent_run_registry_replacements_total",
+          "Agent run contexts displaced by a new installation.",
+          {},
+          snapshot.replacements,
+        );
+        store.counterValue(
+          "openclaw_agent_run_registry_removals_total",
+          "Agent run contexts removed by clear or stale sweep.",
+          { reason: "clear" },
+          snapshot.clears,
+        );
+        store.counterValue(
+          "openclaw_agent_run_registry_removals_total",
+          "Agent run contexts removed by clear or stale sweep.",
+          { reason: "sweep" },
+          snapshot.sweeps,
+        );
+      }
+      for (const {
+        kind,
+        harness,
+        trigger,
+        outcome,
+        created,
+        finalized,
+        live,
+        liveSettled,
+      } of readTurnObjectCensus?.() ?? []) {
+        const labels = {
+          kind,
+          trigger,
+          ...(harness ? { harness } : {}),
+          ...(outcome ? { outcome } : {}),
+        };
+        store.gauge(
+          "openclaw_turn_objects_created",
+          "Turn objects registered in this process.",
+          labels,
+          created,
+        );
+        store.gauge(
+          "openclaw_turn_objects_finalized",
+          "Registered turn objects reported collected by the JavaScript runtime.",
+          labels,
+          finalized,
+        );
+        store.gauge(
+          "openclaw_turn_objects_live",
+          "Registered turn objects awaiting finalization.",
+          labels,
+          live,
+        );
+        store.gauge(
+          "openclaw_turn_objects_live_settled",
+          "Registered turn objects awaiting finalization more than ten minutes after settlement.",
+          labels,
+          liveSettled,
+        );
+      }
       for (const row of outboundHttp?.read() ?? []) {
         const labels = { family: row.family };
         store.counterValue(

@@ -329,13 +329,25 @@ it("delivers batched WebSocket metrics without allocating diagnostic events and 
     setDiagnosticsEnabledForProcess(false);
     expect(recordGatewayWsEvent("chat", 1)).toBe(false);
     setDiagnosticsEnabledForProcess(true);
-    // Revocation between collection and flush removes the borrowed-data consumer.
     recordGatewayWsEvent("chat", 1);
     lease.revoke();
     await yieldImmediate();
     expect(received).toHaveLength(3);
     expect(recordGatewayWsEvent("chat", 1)).toBe(false);
     expect(() => diagnostics.onGatewayWsMetrics?.(() => {})).toThrow("no longer active");
+  } finally {
+    lease.revoke();
+  }
+});
+
+it("retires registry snapshots with the trusted exporter capability", () => {
+  const { lease, diagnostics } = createExporterDiagnostics();
+  try {
+    const collector = diagnostics.collectAgentRunRegistryMetrics?.();
+    expect(collector?.read()?.contexts).toEqual(expect.any(Number));
+    lease.revoke();
+    expect(collector?.read()).toBeUndefined();
+    expect(() => diagnostics.collectAgentRunRegistryMetrics?.()).toThrow(/no longer active/);
   } finally {
     lease.revoke();
   }

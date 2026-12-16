@@ -110,8 +110,17 @@ it.each([
         ...host,
         logInfo,
         buildModelFetch: () => async (input, init) => {
-          const payload = (await new Request(input, init).json()) as Record<string, unknown>;
-          assert(Array.isArray(payload.input));
+          const body = await new Request(input, init).text();
+          const payload: unknown = JSON.parse(body);
+          assert(isRecord(payload) && Array.isArray(payload.input));
+          // The normalized replay comparison sorts object keys. Check the actual
+          // tool bytes at both full requests so a reordered schema cannot hide.
+          if (mode === "healthy" && (requests.length === 0 || requests.length === 3)) {
+            const first = requests[0] ?? payload;
+            assert(Array.isArray(first.tools));
+            expect(first.tools.filter(isRecord).map((tool) => tool.name)).toContain("cache_probe");
+            expect(body).toContain(`"tools":${JSON.stringify(first.tools)}`);
+          }
           const inherited =
             typeof payload.previous_response_id === "string"
               ? history.get(payload.previous_response_id)
@@ -124,7 +133,6 @@ it.each([
             ((mode === "failed-repair" && requests.length === 5) ||
               (unsafe && requests.length === 5) ||
               (exhausted && requests.length === 5) ||
-              // Only cold replay resends this ciphertext; the repair drops rejected reasoning.
               payload.input.some((value) => {
                 const item = value as Record<string, unknown>;
                 return !unsafe && item.encrypted_content === "encrypted_response_1";
@@ -195,7 +203,6 @@ it.each([
                 }
               : responseMessage("msg_" + id, "synthetic answer"),
           ];
-          // A provider-owned empty message precedes encrypted reasoning in the last warm turn.
           if (requests.length === 1) {
             output.unshift(responseMessage("msg_empty", ""));
           }
@@ -222,7 +229,6 @@ it.each([
         },
       });
       try {
-        // Hook/skill refresh and warm reuse are covered by embedded-agent-runner.prompt-cache.test.ts.
         for (let turn = 1; turn <= (conflictingReplay ? 3 : 2); turn++) {
           turnRequests = 0;
           const deliveredBlocks: string[] = [];
@@ -359,9 +365,7 @@ it.each([
             undefined,
           );
         }
-        // The repair changes only the poisoned prefix once. Later cold turns retain it.
         for (let index = unsafe ? 5 : conflictingReplay ? 4 : 1; index < prefixes.length; index++) {
-          // The internal fork starts its own cache identity after the recovered turn.
           if (mode === "deferred-internal" && index === 6) {
             continue;
           }
@@ -382,10 +386,15 @@ it.each([
 
 it.each([
   {
+    api: "openai-responses",
+    provider: "openai",
+    baseUrl: "https://api.openai.com/v1",
+    apiKey: "synthetic-proof",
+  },
+  {
     api: "openai-chatgpt-responses",
     provider: "openai",
     baseUrl: "https://chatgpt.com/backend-api",
-    // ChatGPT sign-in authenticates through an OAuth profile, not a provider key.
     apiKey: undefined,
   },
   {
@@ -395,12 +404,15 @@ it.each([
     apiKey: "synthetic-azure-key", // pragma: allowlist secret
   },
 ] as const)(
-  "sends one cache identity across two $api turns",
+  "preserves model-scoped cache identity across $api turns",
   async ({ api, provider, baseUrl, apiKey }) => {
     await withOpenClawTestState({ label: `responses-family-${api}` }, async (state) => {
       await bindSessionMcpRuntimeTestScheduler();
       const sessionId = `responses-family-${api}`;
       const model = "gpt-5.5";
+      const alternate = "gpt-5.4";
+      const switched = api === "openai-responses";
+      const models = switched ? [model, alternate, alternate, model] : [model, model];
       if (!apiKey) {
         await upsertAuthProfileAsync({
           profileId: "openai:chatgpt",
@@ -437,6 +449,16 @@ it.each([
       });
       const providerConfig = config.models!.providers![provider]!;
       providerConfig.baseUrl = baseUrl;
+      if (switched) {
+        const original = providerConfig.models[0];
+        assert(original);
+        providerConfig.models.push({ ...original, id: alternate, name: alternate });
+        const ref = `${provider}/${alternate}`;
+        config.agents!.defaults!.models![ref] = {
+          params: { transport: "sse", cacheRetention: "short" },
+        };
+        config.agents!.entries!.main!.models = { [ref]: { params: { cacheRetention: "long" } } };
+      }
       if (!apiKey) {
         delete providerConfig.apiKey;
       }
@@ -486,7 +508,7 @@ it.each([
           const id = `response_${requests.length}`;
           const { response, output } = providerResponse({
             api: "openai-responses",
-            model,
+            model: models[requests.length - 1]!,
             id,
             messageId: `msg_${requests.length}`,
             text: `answer ${requests.length}`,
@@ -497,7 +519,8 @@ it.each([
         },
       });
       try {
-        for (const turn of [1, 2]) {
+        for (const [index, selectedModel] of models.entries()) {
+          const turn = index + 1;
           const runId = `${sessionId}-${turn}`;
           const admission = prepareSystemAgentRunAdmission(config, runId, "main", "cache-proof");
           try {
@@ -515,7 +538,7 @@ it.each([
               workspaceDir: state.workspaceDir,
               config,
               provider,
-              model,
+              model: selectedModel,
               agentHarnessRuntimeOverride: "openclaw",
               modelSelectionLocked: true,
               codeModeOverride: false,
@@ -525,19 +548,39 @@ it.each([
               prompt: `turn ${turn}`,
             });
             expect(result.meta.error).toBeUndefined();
+            expect(requests).toHaveLength(turn);
           } finally {
             admission.close();
           }
         }
-        // An Azure host is not a native OpenAI
-        // endpoint, so it sends no prompt_cache_key unless compat.supportsPromptCacheKey is set.
-        const [cacheKey] = requests.map((request) => request.prompt_cache_key);
+        const keys = requests.map((request) => request.prompt_cache_key);
+        const [cacheKey, otherKey] = keys;
+        if (switched) {
+          expect(requests.map((request) => request.model)).toEqual(models);
+          expect(cacheKey).toMatch(/^openclaw-[0-9a-f]{32}$/);
+          expect(otherKey).toMatch(/^openclaw-[0-9a-f]{32}$/);
+          expect(otherKey).not.toBe(cacheKey);
+          expect(keys).toEqual([cacheKey, otherKey, otherKey, cacheKey]);
+          expect(requests.map((request) => request.prompt_cache_retention)).toEqual([
+            undefined,
+            "24h",
+            "24h",
+            undefined,
+          ]);
+          for (const request of requests) {
+            expect(request).not.toHaveProperty("prompt_cache_options");
+          }
+          assertStableProviderPrefix(prefixes[1]!, prefixes[2]!, {
+            label: "same model after switch",
+          });
+          return;
+        }
         if (api === "azure-openai-responses") {
           expect(cacheKey).toBeUndefined();
         } else {
           expect(cacheKey).toMatch(/^openclaw-[0-9a-f]{32}$/);
         }
-        expect(requests.map((request) => request.prompt_cache_key)).toEqual([cacheKey, cacheKey]);
+        expect(keys).toEqual([cacheKey, cacheKey]);
         assertStableProviderPrefix(prefixes[0]!, prefixes[1]!, { label: `${api} turn 2` });
       } finally {
         configureAiTransportHost(host);
